@@ -1,0 +1,63 @@
+name: Build TM2424 AX211 (8086:E440 GF) Wi-Fi Kext
+
+on:
+  push:
+    paths:
+      - '.github/workflows/build-wifi-e440.yml'
+  workflow_dispatch:
+
+jobs:
+  build-wifi:
+    runs-on: macos-15-intel
+    steps:
+      - name: Clone lhl-be211-wireless & extract source
+        run: |
+          git clone --depth=1 https://github.com/lems-hardware/lhl-be211-wireless.git be211
+          mkdir -p "$RUNNER_TEMP/driver"
+          tar -xzf be211/source/AirportItlwm-BE211-attempt-101-source.tar.gz -C "$RUNNER_TEMP/driver"
+
+      - name: Fetch iwlwifi-sc-a0-gf-a0-100.ucode & patch for TM2424 (0xE440 / 0x0094)
+        run: |
+          rm -f "$RUNNER_TEMP/driver/itlwm/firmware/iwlwifi-sc-a0-wh-b0-c106.ucode"
+          curl -fL "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/intel/iwlwifi/iwlwifi-sc-a0-gf-a0-100.ucode" \
+            -o "$RUNNER_TEMP/driver/itlwm/firmware/iwlwifi-sc-a0-gf-a0-100.ucode"
+          ls -lh "$RUNNER_TEMP/driver/itlwm/firmware/iwlwifi-sc-a0-gf-a0-100.ucode"
+
+          python3 - <<'PY'
+          import pathlib
+
+          # 1. Update firmware-order.txt
+          fo = pathlib.Path("be211/source/firmware-order.txt")
+          fo.write_text(fo.read_text().replace("iwlwifi-sc-a0-wh-b0-c106.ucode", "iwlwifi-sc-a0-gf-a0-100.ucode"))
+
+          # 2. Patch driver sources for TM2424 AX211 (8086:E440, SUBSYS 8086:0094, GF A0)
+          drv = pathlib.Path(__import__("os").environ["RUNNER_TEMP"]) / "driver"
+          replacements = [
+              ("0x01148086", "0x00948086"),
+              ("IWL_PCI_DEVICE(0xe440, 0x0114,", "IWL_PCI_DEVICE(0xe440, 0x0094,"),
+              ("iwlwifi-sc-a0-wh-b0-c106.ucode", "iwlwifi-sc-a0-gf-a0-100.ucode"),
+          ]
+          patched = 0
+          for p in drv.rglob("*"):
+              if p.is_file() and p.suffix in {".c", ".cpp", ".h", ".hpp", ".plist"}:
+                  txt = p.read_text(errors="ignore")
+                  new_txt = txt
+                  for old, new in replacements:
+                      new_txt = new_txt.replace(old, new)
+                  if new_txt != txt:
+                      p.write_text(new_txt)
+                      print("Patched:", p.relative_to(drv))
+                      patched += 1
+          assert patched >= 2, f"Expected >=2 patched files, got {patched}"
+          PY
+
+      - name: Build AirportItlwm.kext for macOS Sequoia 15.8.3
+        run: |
+          python3 be211/source/build.py "$RUNNER_TEMP/driver" "$RUNNER_TEMP/output" /usr/bin/ld
+          ls -lh "$RUNNER_TEMP/output/AirportItlwm.kext/Contents/MacOS/AirportItlwm"
+
+      - name: Upload AirportItlwm-TM2424-E440
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirportItlwm-TM2424-E440
+          path: ${{ runner.temp }}/output/AirportItlwm.kext
