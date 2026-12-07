@@ -14,7 +14,7 @@ jobs:
 
       - name: Unpack tm2424-src.zip
         run: |
-          unzip -o tm2424-src.zip -d src
+          python3 -c "import zipfile, os; z=zipfile.ZipFile('tm2424-src.zip'); [ (os.makedirs(os.path.dirname('src/'+n.replace('\\\\','/')), exist_ok=True), open('src/'+n.replace('\\\\','/'),'wb').write(z.read(n))) for n in z.namelist() if not n.endswith('/') and not n.endswith('\\\\') ]"
           ls -la src src/kexts
 
       - name: Fetch MacKernelSDK
