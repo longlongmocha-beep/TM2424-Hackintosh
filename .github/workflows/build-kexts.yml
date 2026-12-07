@@ -1,0 +1,46 @@
+name: Build TM2424 macOS Kexts & Tools
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-macos-artifacts:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Unpack tm2424-src.zip
+        run: |
+          unzip -o tm2424-src.zip -d src
+          ls -la src src/kexts
+
+      - name: Fetch MacKernelSDK
+        run: |
+          mkdir -p deps
+          git clone --depth=1 https://github.com/acidanthera/MacKernelSDK.git deps/MacKernelSDK
+
+      - name: Build all TM2424 kexts & CLI tools
+        run: |
+          mkdir -p dist
+          export MACKERNELSDK="$PWD/deps/MacKernelSDK"
+          export DIST_DIR="$PWD/dist"
+
+          for mod in src/kexts/*; do
+            if [ -f "$mod/build.sh" ]; then
+              echo "=== Building $mod ==="
+              sed -i '' 's/\r$//' "$mod/build.sh"
+              chmod +x "$mod/build.sh"
+              (cd "$mod" && ./build.sh "$DIST_DIR")
+            fi
+          done
+
+          ls -la "$DIST_DIR"
+
+      - name: Upload built kexts & tools
+        uses: actions/upload-artifact@v4
+        with:
+          name: TM2424-Hackintosh-Artifacts
+          path: dist/
