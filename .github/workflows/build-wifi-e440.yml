@@ -16,7 +16,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/driver"
           tar -xzf be211/source/AirportItlwm-BE211-attempt-101-source.tar.gz -C "$RUNNER_TEMP/driver"
 
-      - name: Fetch iwlwifi-sc-a0-gf-a0-100.ucode & patch for TM2424 (Full BZ MLD API 100)
+      - name: Fetch iwlwifi-sc-a0-gf-a0-100.ucode & patch for TM2424 (Full BZ MLD API 100 + MAC v3 / LINK v7)
         run: |
           rm -f "$RUNNER_TEMP/driver/itlwm/firmware/iwlwifi-sc-a0-wh-b0-c106.ucode"
           curl -fL "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/intel/iwlwifi/iwlwifi-sc-a0-gf-a0-100.ucode" \
@@ -31,16 +31,7 @@ jobs:
 
           drv = pathlib.Path(os.environ["RUNNER_TEMP"]) / "driver"
 
-          # 1. Info.plist: match 0xe4408086 unconditionally
-          for pl in drv.rglob("Info.plist"):
-              t = pl.read_text(errors="ignore")
-              if "0x01148086" in t:
-                  t = t.replace("\t\t\t<key>IOPCISecondaryMatch</key>\n\t\t\t<string>0x01148086</string>\n", "")
-                  t = t.replace("0x01148086", "0x00948086")
-                  pl.write_text(t)
-                  print("Patched plist:", pl.relative_to(drv))
-
-          # 2. ItlIwx.hpp: disable BE211 scan-only stub -> enable full native Wi-Fi stack (WPA2/WPA3/5GHz)
+          # 1. ItlIwx.hpp: disable BE211 scan-only stub -> enable full native Wi-Fi stack
           hpp = drv / "itlwm/hal_iwx/ItlIwx.hpp"
           ht = hpp.read_text()
           old_hpp = "bool isBE211ScanOnly() const { return com.sc_be.family == IwxBE::SC; }"
@@ -48,10 +39,10 @@ jobs:
           hpp.write_text(ht.replace(old_hpp, "bool isBE211ScanOnly() const { return false; }"))
           print("Patched ItlIwx.hpp")
 
-          # 3. ItlIwx.cpp: keep SC firmware + embedded PNVM + ALIVE v8, route API 100 to full BZ MLD path
+          # 2. ItlIwx.cpp: keep SC firmware + embedded PNVM + ALIVE v8, route API 100 to full BZ MLD path
           cpp = drv / "itlwm/hal_iwx/ItlIwx.cpp"
           ct = cpp.read_text()
-          replacements = [
+          cpp_replacements = [
               ("IWL_PCI_DEVICE(0xe440, 0x0114,", "IWL_PCI_DEVICE(0xe440, PCI_ANY_ID,"),
               ("iwlwifi-sc-a0-wh-b0-c106.ucode", "iwlwifi-sc-a0-gf-a0-100.ucode"),
               ("if (sc->sc_hw_rev != 0x480 || sc->sc_hw_rf_id != 0x20113100)", "if ((sc->sc_hw_rev & 0xFF0) != 0x480)"),
@@ -74,16 +65,64 @@ jobs:
               ("        if (IEEE80211_ADDR_EQ(etheranyaddr, sc->sc_ic.ic_myaddr))",
                "        sc->sc_pcitag->setProperty(\"AirportItlwm-TM2424Stage\", \"nvm-get-ok\");\n        if (IEEE80211_ADDR_EQ(etheranyaddr, sc->sc_ic.ic_myaddr))"),
           ]
-          for old, new in replacements:
-              assert old in ct, f"Pattern not found in ItlIwx.cpp: {old!r}"
+          for old, new in cpp_replacements:
+              assert ct.count(old) == 1, f"Expected 1 match in ItlIwx.cpp for {old!r}, got {ct.count(old)}"
               ct = ct.replace(old, new)
           cpp.write_text(ct)
-          print(f"Patched ItlIwx.cpp ({len(replacements)} rules verified)")
+          print(f"Patched ItlIwx.cpp ({len(cpp_replacements)} rules verified)")
+
+          # 3. ItlIwxMld.cpp: support MAC_CONFIG_CMD v3 (52B) and LINK_CONFIG_CMD v7 (208B) in API 100
+          mld = drv / "itlwm/hal_iwx/ItlIwxMld.cpp"
+          mt = mld.read_text()
+          mld_replacements = [
+              ("    cmd->flags_mask = htole32(flags);",
+               "    int link_ver_fm = iwx_lookup_cmd_ver(sc, IWX_MAC_CONF_GROUP, IWX_MLD_LINK_CONFIG_CMD);\n"
+               "    cmd->flags_mask = (link_ver_fm >= 6 && link_ver_fm != IWX_FW_CMD_VER_UNKNOWN) ? 0 : htole32(flags);"),
+              ("    if (iwx_lookup_cmd_ver(sc, IWX_MAC_CONF_GROUP,\n"
+               "        IWX_MLD_MAC_CONFIG_CMD) != 2)\n"
+               "        return ENOTSUP;",
+               "    int mac_ver = iwx_lookup_cmd_ver(sc, IWX_MAC_CONF_GROUP, IWX_MLD_MAC_CONFIG_CMD);\n"
+               "    if (mac_ver != 2 && mac_ver != 3)\n"
+               "        return ENOTSUP;"),
+              ("        if (action != IWX_FW_CTXT_ACTION_ADD) {\n"
+               "            cmd.he_support = htole16(1);\n"
+               "            if (ic->ic_wcl_peer_is_mlo || (ni->ni_flags & IEEE80211_NODE_EHT))\n"
+               "                cmd.eht_support = htole32(1);\n"
+               "        }",
+               "        if (action != IWX_FW_CTXT_ACTION_ADD) {\n"
+               "            if (mac_ver >= 3) {\n"
+               "                uint8_t *gen = (uint8_t *)&cmd.he_support;\n"
+               "                gen[0] = 1;\n"
+               "                if (ic->ic_wcl_peer_is_mlo || (ni->ni_flags & IEEE80211_NODE_EHT))\n"
+               "                    gen[2] = 1;\n"
+               "            } else {\n"
+               "                cmd.he_support = htole16(1);\n"
+               "                if (ic->ic_wcl_peer_is_mlo || (ni->ni_flags & IEEE80211_NODE_EHT))\n"
+               "                    cmd.eht_support = htole32(1);\n"
+               "            }\n"
+               "        }"),
+              ("        (link_version != 1 && link_version != 2 &&\n"
+               "            link_version != IWX_FW_CMD_VER_UNKNOWN) ||",
+               "        (link_version < 1 || (link_version > 7 && link_version != IWX_FW_CMD_VER_UNKNOWN)) ||"),
+          ]
+          for old, new in mld_replacements:
+              assert mt.count(old) == 1, f"Expected 1 match in ItlIwxMld.cpp for {old!r}, got {mt.count(old)}"
+              mt = mt.replace(old, new)
+          mld.write_text(mt)
+          print(f"Patched ItlIwxMld.cpp ({len(mld_replacements)} rules verified)")
           PY
 
       - name: Build AirportItlwm.kext for macOS Sequoia 15.8.3
         run: |
           python3 be211/source/build.py "$RUNNER_TEMP/driver" "$RUNNER_TEMP/output" /usr/bin/ld
+          python3 - <<'PY'
+          import os, pathlib
+          pl = pathlib.Path(os.environ["RUNNER_TEMP"]) / "output/AirportItlwm.kext/Contents/Info.plist"
+          t = pl.read_text()
+          t = t.replace("\t\t\t<key>IOPCISecondaryMatch</key>\n\t\t\t<string>0x01148086</string>\n", "")
+          pl.write_text(t)
+          print("Cleaned IOPCISecondaryMatch in output Info.plist")
+          PY
           ls -lh "$RUNNER_TEMP/output/AirportItlwm.kext/Contents/MacOS/AirportItlwm"
 
       - name: Upload AirportItlwm-TM2424-E440
