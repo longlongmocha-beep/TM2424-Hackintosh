@@ -16,7 +16,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/driver"
           tar -xzf be211/source/AirportItlwm-BE211-attempt-101-source.tar.gz -C "$RUNNER_TEMP/driver"
 
-      - name: Fetch iwlwifi-sc-a0-gf-a0-100.ucode & patch for TM2424 (0xE440 / 0x0094)
+      - name: Fetch iwlwifi-sc-a0-gf-a0-100.ucode & patch for TM2424 (0xE440 / 0x0094 GF API 100)
         run: |
           rm -f "$RUNNER_TEMP/driver/itlwm/firmware/iwlwifi-sc-a0-wh-b0-c106.ucode"
           curl -fL "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/intel/iwlwifi/iwlwifi-sc-a0-gf-a0-100.ucode" \
@@ -24,18 +24,19 @@ jobs:
           ls -lh "$RUNNER_TEMP/driver/itlwm/firmware/iwlwifi-sc-a0-gf-a0-100.ucode"
 
           python3 - <<'PY'
-          import pathlib
+          import os, pathlib
 
-          # 1. Update firmware-order.txt
           fo = pathlib.Path("be211/source/firmware-order.txt")
           fo.write_text(fo.read_text().replace("iwlwifi-sc-a0-wh-b0-c106.ucode", "iwlwifi-sc-a0-gf-a0-100.ucode"))
 
-          # 2. Patch driver sources for TM2424 AX211 (8086:E440, SUBSYS 8086:0094, GF A0)
-          drv = pathlib.Path(__import__("os").environ["RUNNER_TEMP"]) / "driver"
+          drv = pathlib.Path(os.environ["RUNNER_TEMP"]) / "driver"
           replacements = [
               ("0x01148086", "0x00948086"),
               ("IWL_PCI_DEVICE(0xe440, 0x0114,", "IWL_PCI_DEVICE(0xe440, 0x0094,"),
               ("iwlwifi-sc-a0-wh-b0-c106.ucode", "iwlwifi-sc-a0-gf-a0-100.ucode"),
+              ("if (sc->sc_hw_rev != 0x480 || sc->sc_hw_rf_id != 0x20113100)", "if ((sc->sc_hw_rev & 0xFF0) != 0x480)"),
+              ("if (!err && (sc->sc_fw_api != 106 ||\n                     iwx_lookup_notif_ver(sc, IWX_LEGACY_GROUP, IWX_ALIVE) != 8))", "if (!err && (sc->sc_fw_api < 96 || sc->sc_fw_api > 110))"),
+              ("(alive_ver != 8 || alive_len != sizeof(struct iwx_alive_resp_v8))", "(!(alive_ver == 6 || alive_ver == 7 || alive_ver == 8))"),
           ]
           patched = 0
           for p in drv.rglob("*"):
