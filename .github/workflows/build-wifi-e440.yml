@@ -16,10 +16,10 @@ jobs:
           mkdir -p "$RUNNER_TEMP/driver"
           tar -xzf be211/source/AirportItlwm-BE211-attempt-101-source.tar.gz -C "$RUNNER_TEMP/driver"
 
-      - name: Fetch iwlwifi-sc-a0-gf-a0-100.ucode & patch for TM2424 (0xE440 / 0x0094 GF API 100)
+      - name: Fetch iwlwifi-sc-a0-gf-a0-100.ucode & patch for TM2424 (Full BZ MLD API 100)
         run: |
           rm -f "$RUNNER_TEMP/driver/itlwm/firmware/iwlwifi-sc-a0-wh-b0-c106.ucode"
-          curl -fL "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/intel/iwlwifi/iwlwifi-sc-a0-gf-a0-100.ucode" \
+          curl -fL "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/intel/iwlwifi/iwlwifi-sc-a0-gf-a0-100.ucode" \
             -o "$RUNNER_TEMP/driver/itlwm/firmware/iwlwifi-sc-a0-gf-a0-100.ucode"
           ls -lh "$RUNNER_TEMP/driver/itlwm/firmware/iwlwifi-sc-a0-gf-a0-100.ucode"
 
@@ -30,26 +30,55 @@ jobs:
           fo.write_text(fo.read_text().replace("iwlwifi-sc-a0-wh-b0-c106.ucode", "iwlwifi-sc-a0-gf-a0-100.ucode"))
 
           drv = pathlib.Path(os.environ["RUNNER_TEMP"]) / "driver"
+
+          # 1. Info.plist: match 0xe4408086 unconditionally
+          for pl in drv.rglob("Info.plist"):
+              t = pl.read_text(errors="ignore")
+              if "0x01148086" in t:
+                  t = t.replace("\t\t\t<key>IOPCISecondaryMatch</key>\n\t\t\t<string>0x01148086</string>\n", "")
+                  t = t.replace("0x01148086", "0x00948086")
+                  pl.write_text(t)
+                  print("Patched plist:", pl.relative_to(drv))
+
+          # 2. ItlIwx.hpp: disable BE211 scan-only stub -> enable full native Wi-Fi stack (WPA2/WPA3/5GHz)
+          hpp = drv / "itlwm/hal_iwx/ItlIwx.hpp"
+          ht = hpp.read_text()
+          old_hpp = "bool isBE211ScanOnly() const { return com.sc_be.family == IwxBE::SC; }"
+          assert old_hpp in ht, "Missing isBE211ScanOnly in ItlIwx.hpp"
+          hpp.write_text(ht.replace(old_hpp, "bool isBE211ScanOnly() const { return false; }"))
+          print("Patched ItlIwx.hpp")
+
+          # 3. ItlIwx.cpp: keep SC firmware + embedded PNVM + ALIVE v8, route API 100 to full BZ MLD path
+          cpp = drv / "itlwm/hal_iwx/ItlIwx.cpp"
+          ct = cpp.read_text()
           replacements = [
-              ("0x01148086", "0x00948086"),
-              ("IWL_PCI_DEVICE(0xe440, 0x0114,", "IWL_PCI_DEVICE(0xe440, 0x0094,"),
+              ("IWL_PCI_DEVICE(0xe440, 0x0114,", "IWL_PCI_DEVICE(0xe440, PCI_ANY_ID,"),
               ("iwlwifi-sc-a0-wh-b0-c106.ucode", "iwlwifi-sc-a0-gf-a0-100.ucode"),
               ("if (sc->sc_hw_rev != 0x480 || sc->sc_hw_rf_id != 0x20113100)", "if ((sc->sc_hw_rev & 0xFF0) != 0x480)"),
-              ("if (!err && (sc->sc_fw_api != 106 ||\n                     iwx_lookup_notif_ver(sc, IWX_LEGACY_GROUP, IWX_ALIVE) != 8))", "if (!err && (sc->sc_fw_api < 96 || sc->sc_fw_api > 110))"),
-              ("(alive_ver != 8 || alive_len != sizeof(struct iwx_alive_resp_v8))", "(!(alive_ver == 6 || alive_ver == 7 || alive_ver == 8))"),
+              ("if (!err && (sc->sc_fw_api != 106 ||\n                     iwx_lookup_notif_ver(sc, IWX_LEGACY_GROUP, IWX_ALIVE) != 8))",
+               "if (!err && (sc->sc_fw_api < 96 || sc->sc_fw_api > 110))"),
+              ("    if (com.sc_be.family == IwxBE::SC)\n        return kIOReturnUnsupported;",
+               "    if (false)\n        return kIOReturnUnsupported;"),
+              ("    if (com.sc_be.family == IwxBE::SC)\n        return false;",
+               "    if (false)\n        return false;"),
+              ("(sc->sc_be.family == IwxBE::SC && qid != IWX_DQA_CMD_QUEUE))",
+               "false)"),
+              ("    bool sc_probe = sc->sc_be.family == IwxBE::SC;",
+               "    bool sc_probe = false;"),
+              ("    if (sc->sc_be.family == IwxBE::SC) {\n        unsigned phy_version =",
+               "    if (false) {\n        unsigned phy_version ="),
+              ("    if (sc->sc_be.family == IwxBE::SC)\n        return ENOTSUP;",
+               "    if (false)\n        return ENOTSUP;"),
+              ("    err = iwx_wait_notification(sc, &sc->sc_init_complete, wait_flags, 2000);\n    if (err)\n        return err;",
+               "    sc->sc_pcitag->setProperty(\"AirportItlwm-TM2424Stage\", \"waiting-init-complete\");\n    err = iwx_wait_notification(sc, &sc->sc_init_complete, wait_flags, 2000);\n    if (err) {\n        sc->sc_pcitag->setProperty(\"AirportItlwm-TM2424Stage\", \"init-complete-failed\");\n        return err;\n    }\n    sc->sc_pcitag->setProperty(\"AirportItlwm-TM2424Stage\", \"init-complete-ok\");"),
+              ("        if (IEEE80211_ADDR_EQ(etheranyaddr, sc->sc_ic.ic_myaddr))",
+               "        sc->sc_pcitag->setProperty(\"AirportItlwm-TM2424Stage\", \"nvm-get-ok\");\n        if (IEEE80211_ADDR_EQ(etheranyaddr, sc->sc_ic.ic_myaddr))"),
           ]
-          patched = 0
-          for p in drv.rglob("*"):
-              if p.is_file() and p.suffix in {".c", ".cpp", ".h", ".hpp", ".plist"}:
-                  txt = p.read_text(errors="ignore")
-                  new_txt = txt
-                  for old, new in replacements:
-                      new_txt = new_txt.replace(old, new)
-                  if new_txt != txt:
-                      p.write_text(new_txt)
-                      print("Patched:", p.relative_to(drv))
-                      patched += 1
-          assert patched >= 2, f"Expected >=2 patched files, got {patched}"
+          for old, new in replacements:
+              assert old in ct, f"Pattern not found in ItlIwx.cpp: {old!r}"
+              ct = ct.replace(old, new)
+          cpp.write_text(ct)
+          print(f"Patched ItlIwx.cpp ({len(replacements)} rules verified)")
           PY
 
       - name: Build AirportItlwm.kext for macOS Sequoia 15.8.3
